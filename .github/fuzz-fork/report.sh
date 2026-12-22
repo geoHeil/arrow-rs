@@ -5,11 +5,12 @@
 set -uo pipefail
 target=$1
 mode=$2
-max_replay=${MAX_REPLAY:-80}
+max_replay=${MAX_REPLAY:-3000}
+bin=target/x86_64-unknown-linux-gnu/release/$target
 strip() { sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g'; }
 shopt -s nullglob
 files=(artifacts/"$target"/*)
-echo "== $target: ${#files[@]} artifact file(s), replaying at most $max_replay (smallest first)"
+echo "== $target: ${#files[@]} artifact file(s), replaying at most $max_replay (smallest first), through the binary directly"
 [ "${#files[@]}" -eq 0 ] && exit 0
 mapfile -t files < <(ls -S -r "${files[@]}" | head -n "$max_replay")
 
@@ -17,7 +18,7 @@ declare -A seen count
 : > distinct.txt
 for f in "${files[@]}"; do
   size=$(stat -c%s "$f")
-  out=$(timeout 180 cargo +nightly fuzz run "$target" "$f" 2>&1 | strip)
+  out=$(timeout 60 "$bin" "$f" 2>&1 | strip)
   if grep -q "panicked at " <<<"$out"; then
     key="panic $(grep -m1 -oE 'panicked at [^ ]*' <<<"$out" | sed -E 's#.*/arrow-rs/arrow-rs/##')"
   elif grep -q "allocation cap exceeded" <<<"$out"; then
@@ -43,6 +44,13 @@ done
 echo
 echo "== $target: ${#seen[@]} distinct cause(s) among the replayed files"
 for k in "${!seen[@]}"; do echo "  [${count[$k]} files] $k  <- ${seen[$k]} ($(stat -c%s "${seen[$k]}") bytes)"; done
+
+echo
+echo "== representatives, replayed with: cargo fuzz run $target <file>"
+while read -r f; do
+  echo "---- $f ($(stat -c%s "$f") bytes)"
+  cargo +nightly fuzz run "$target" "$f" 2>&1 | strip | grep -E "panicked at|allocation cap|SUMMARY|ERROR" | head -n 4
+done < distinct.txt
 
 if [ "$mode" = tmin ]; then
   while read -r f; do

@@ -56,6 +56,8 @@ jobs:
           bin=target/x86_64-unknown-linux-gnu/release/${{ matrix.target }}
           echo "asan symbols in binary: $(nm "$bin" 2>/dev/null | grep -c '__asan_init')"
           echo "asan symbols (dynamic/strings): $(strings "$bin" | grep -c 'AddressSanitizer')"
+      - name: Unit tests of the fuzz crate
+        run: cargo +nightly test --lib 2>&1 | tail -n 15
       - name: Fuzz (plain, stops at the first crash)
         run: |
           set +e
