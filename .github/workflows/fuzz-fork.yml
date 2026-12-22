@@ -1,0 +1,116 @@
+# Fork-only. Never offer this file upstream.
+name: Fuzz (fork only)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/fuzz-run-fork]
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [stream_decoder, file_reader, compressed_buffer_length]
+    defaults:
+      run:
+        working-directory: arrow-ipc/fuzz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install nightly
+        working-directory: .
+        run: |
+          rustup toolchain install nightly --profile minimal --no-self-update
+          rustc +nightly -vV
+      - name: Cache cargo-fuzz
+        id: cf
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae  # v5.0.5
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-v1
+      - name: Install cargo-fuzz
+        if: steps.cf.outputs.cache-hit != 'true'
+        run: cargo install cargo-fuzz --locked
+      - name: Write seed corpus
+        run: |
+          cargo +nightly run --example write_seeds
+          find corpus -type f | xargs ls -l
+      - name: Fuzz (plain, stops at the first crash)
+        run: |
+          set +e
+          cargo +nightly fuzz run ${{ matrix.target }} -- \
+            -max_total_time=300 -rss_limit_mb=2048 -timeout=30 -print_final_stats=1 \
+            2>&1 | sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' | tee plain.log | tail -n 80
+          echo "libfuzzer exit: ${PIPESTATUS[0]}"
+          grep -E "^#[0-9]+|Done [0-9]+ runs|stat::number_of_executed_units" plain.log | tail -n 3
+      - name: Fuzz (fork mode, keeps going after a crash)
+        run: |
+          set +e
+          cargo +nightly fuzz run ${{ matrix.target }} -- \
+            -fork=2 -ignore_crashes=1 -max_total_time=300 -rss_limit_mb=2048 -timeout=30 \
+            2>&1 | sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' | tee fork.log | tail -n 40
+          grep -E "^#[0-9]+" fork.log | tail -n 3
+      - name: Report crashes
+        run: ../../.github/fuzz-fork/report.sh ${{ matrix.target }} report
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: |
+            arrow-ipc/fuzz/artifacts/${{ matrix.target }}
+            arrow-ipc/fuzz/distinct.txt
+            arrow-ipc/fuzz/plain.log
+            arrow-ipc/fuzz/fork.log
+          if-no-files-found: warn
+
+  reproduce:
+    name: reproduce ${{ matrix.target }}
+    needs: fuzz
+    if: always() && needs.fuzz.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [stream_decoder, file_reader, compressed_buffer_length]
+    defaults:
+      run:
+        working-directory: arrow-ipc/fuzz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        continue-on-error: true
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: dl
+      - name: Place artifacts
+        run: |
+          mkdir -p artifacts
+          find ../../dl -maxdepth 4 -type d -path "*artifacts/${{ matrix.target }}" -exec cp -r {} artifacts/ \; || true
+          ls -l artifacts/${{ matrix.target }} 2>/dev/null || echo "no artifacts"
+      - name: Install nightly
+        working-directory: .
+        run: |
+          rustup toolchain install nightly --profile minimal --no-self-update
+          rustc +nightly -vV
+      - name: Cache cargo-fuzz
+        id: cf
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae  # v5.0.5
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-v1
+      - name: Install cargo-fuzz
+        if: steps.cf.outputs.cache-hit != 'true'
+        run: cargo install cargo-fuzz --locked
+      - name: Replay on a fresh runner, then minimise one input per cause
+        run: ../../.github/fuzz-fork/report.sh ${{ matrix.target }} tmin
