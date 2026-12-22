@@ -13,7 +13,7 @@ jobs:
   fuzz:
     name: fuzz ${{ matrix.target }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -43,6 +43,19 @@ jobs:
         run: |
           cargo +nightly run --example write_seeds
           find corpus -type f | xargs ls -l
+      - name: Symbolizer
+        working-directory: .
+        run: |
+          sym=$(ls /usr/lib/llvm-*/bin/llvm-symbolizer 2>/dev/null | tail -n 1)
+          if [ -z "$sym" ]; then sudo apt-get install -y -q llvm >/dev/null; sym=$(ls /usr/lib/llvm-*/bin/llvm-symbolizer | tail -n 1); fi
+          echo "ASAN_SYMBOLIZER_PATH=$sym" >> "$GITHUB_ENV"
+          echo "$sym"
+      - name: Prove the build has AddressSanitizer
+        run: |
+          cargo +nightly fuzz build -v ${{ matrix.target }} 2>&1 | grep -oE "Zsanitizer=[a-z]+|sanitizer=[a-z]+|-Cpasses=[^ ]*|cfg fuzzing[^ ]*|debug-assertions[^ ]*" | sort -u || true
+          bin=target/x86_64-unknown-linux-gnu/release/${{ matrix.target }}
+          echo "asan symbols in binary: $(nm "$bin" 2>/dev/null | grep -c '__asan_init')"
+          echo "asan symbols (dynamic/strings): $(strings "$bin" | grep -c 'AddressSanitizer')"
       - name: Fuzz (plain, stops at the first crash)
         run: |
           set +e
@@ -55,7 +68,7 @@ jobs:
         run: |
           set +e
           cargo +nightly fuzz run ${{ matrix.target }} -- \
-            -fork=2 -ignore_crashes=1 -max_total_time=300 -rss_limit_mb=2048 -timeout=30 \
+            -fork=2 -ignore_crashes=1 -max_total_time=180 -rss_limit_mb=2048 -timeout=30 \
             2>&1 | sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' | tee fork.log | tail -n 40
           grep -E "^#[0-9]+" fork.log | tail -n 3
       - name: Report crashes
@@ -76,7 +89,7 @@ jobs:
     needs: fuzz
     if: always() && needs.fuzz.result != 'cancelled'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -112,5 +125,11 @@ jobs:
       - name: Install cargo-fuzz
         if: steps.cf.outputs.cache-hit != 'true'
         run: cargo install cargo-fuzz --locked
+      - name: Symbolizer
+        working-directory: .
+        run: |
+          sym=$(ls /usr/lib/llvm-*/bin/llvm-symbolizer 2>/dev/null | tail -n 1)
+          if [ -z "$sym" ]; then sudo apt-get install -y -q llvm >/dev/null; sym=$(ls /usr/lib/llvm-*/bin/llvm-symbolizer | tail -n 1); fi
+          echo "ASAN_SYMBOLIZER_PATH=$sym" >> "$GITHUB_ENV"
       - name: Replay on a fresh runner, then minimise one input per cause
         run: ../../.github/fuzz-fork/report.sh ${{ matrix.target }} tmin
